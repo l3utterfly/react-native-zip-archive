@@ -52,10 +52,53 @@ static BOOL RNZAValidName(NSString *name) {
   return YES;
 }
 
+// What unzip and zipSources are doing; the same fields as Android's ZipProgress and the Windows
+// engine's Update. Passes on at most one report per 100 ms, plus the switch from scanning and the
+// final 100 %: callers report every entry, and each event crosses to JS.
+typedef void (^RNZAProgressSink)(double fraction, NSString *entry, BOOL scanning, unsigned long long count);
+
+@interface RNZAProgressThrottle : NSObject
+- (instancetype)initWithSink:(RNZAProgressSink)sink;
+// fraction: share of the work done, 0..1 (0 while scanning). entry: '/'-separated archive name being
+// processed, or just found while scanning; @"" for none. count: entries found so far while
+// scanning, the final count afterwards.
+- (void)update:(double)fraction entry:(NSString *)entry scanning:(BOOL)scanning count:(unsigned long long)count;
+@end
+
+@implementation RNZAProgressThrottle {
+  RNZAProgressSink _sink;
+  CFAbsoluteTime _last;
+  BOOL _emitted, _lastScanning, _finished;
+}
+
+- (instancetype)initWithSink:(RNZAProgressSink)sink {
+  if ((self = [super init])) _sink = [sink copy];
+  return self;
+}
+
+- (void)update:(double)fraction entry:(NSString *)entry scanning:(BOOL)scanning count:(unsigned long long)count {
+  const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  const BOOL complete = fraction >= 1 && !scanning;
+  if (_finished || (_emitted && scanning == _lastScanning && !complete && now - _last < 0.1)) return;
+  _last = now;
+  _emitted = YES;
+  _lastScanning = scanning;
+  _finished = complete;
+  _sink(fraction, entry ?: @"", scanning, count);
+}
+@end
+
+// Below 1 until the operation really ends, so only the final report counts as complete.
+static double RNZAFraction(unsigned long long done, unsigned long long total) {
+  return total ? MIN(0.999, (double)done / (double)total) : 0;
+}
+
 @interface RNZASourcePlanner : NSObject
 @property (nonatomic, readonly) NSMutableArray<NSString *> *names; // archive entry names, in write order
 @property (nonatomic, readonly) NSMutableArray *paths;             // file path, or NSNull for a directory
 @property (nonatomic, readonly) unsigned long long total;
+// Hears every entry found (scanning); nil for none.
+@property (nonatomic, strong) RNZAProgressThrottle *progress;
 - (instancetype)initWithDestination:(NSString *)destination;
 - (BOOL)addSource:(id)source error:(NSString **)error;
 @end
@@ -88,6 +131,7 @@ static BOOL RNZAValidName(NSString *name) {
   _kinds[name] = @YES;
   [_names addObject:name];
   [_paths addObject:[NSNull null]];
+  [_progress update:0 entry:name scanning:YES count:_names.count];
   return YES;
 }
 
@@ -112,6 +156,7 @@ static BOOL RNZAValidName(NSString *name) {
   [_names addObject:name];
   [_paths addObject:path];
   _total += size;
+  [_progress update:0 entry:name scanning:YES count:_names.count];
   return YES;
 }
 
@@ -300,7 +345,9 @@ destinationPath:(NSString *)destinationPath
        reject:(RCTPromiseRejectBlock)reject {
     self.progress = 0.0;
     self.processedFilePath = @"";
-    [self zipArchiveProgressEvent:0 total:1]; // force 0%
+    // Layla: entry names, scanning while the directory is read, throttled (was one event per entry).
+    RNZAProgressThrottle *progress = [self progressFor:from];
+    [progress update:0 entry:@"" scanning:YES count:0];
 
     NSError *error = nil;
 
@@ -310,6 +357,7 @@ destinationPath:(NSString *)destinationPath
     unsigned long long totalSize = payloadSize ? [payloadSize unsignedLongLongValue] : 0;
 
     __block unsigned long long extractedBytes = 0;
+    __block unsigned long long entryCount = 0;
     __weak RNZipArchive *weakSelf = self;
 
     BOOL success = [SSZipArchive unzipFileAtPath:from
@@ -326,17 +374,17 @@ destinationPath:(NSString *)destinationPath
                                         return;
                                     }
                                     strongSelf.processedFilePath = entry;
-                                    if (totalSize > 0) {
-                                        extractedBytes += zipInfo.uncompressed_size;
-                                        [strongSelf zipArchiveProgressEvent:extractedBytes total:totalSize];
-                                    } else {
-                                        [strongSelf zipArchiveProgressEvent:entryNumber total:total];
-                                    }
+                                    // Bytes of the entries before this one.
+                                    entryCount = (unsigned long long)total;
+                                    const double fraction = totalSize > 0 ? RNZAFraction(extractedBytes, totalSize)
+                                                                          : RNZAFraction(entryNumber, total);
+                                    [progress update:fraction entry:entry scanning:NO count:total];
+                                    extractedBytes += zipInfo.uncompressed_size;
                                 }
                               completionHandler:nil];
 
     self.progress = 1.0;
-    [self zipArchiveProgressEvent:1 total:1]; // force 100%
+    [progress update:1 entry:@"" scanning:NO count:entryCount]; // force 100%
 
     if (success) {
         resolve(destinationPath);
@@ -527,13 +575,15 @@ compressionLevel:(double)compressionLevel
             reject:(RCTPromiseRejectBlock)reject {
     self.progress = 0.0;
     self.processedFilePath = @"";
-    [self zipArchiveProgressEvent:0 total:1]; // force 0%
+    RNZAProgressThrottle *progress = [self progressFor:destinationPath];
+    [progress update:0 entry:@"" scanning:YES count:0];
 
     if (compressionLevel != -1 && (compressionLevel < 0 || compressionLevel > 9 || compressionLevel != floor(compressionLevel))) {
         reject(@"zip_error", @"Compression level must be -1 or 0..9", nil);
         return;
     }
     RNZASourcePlanner *planner = [[RNZASourcePlanner alloc] initWithDestination:destinationPath];
+    planner.progress = progress;
     NSString *message = nil;
     for (id source in sources) {
         if (![planner addSource:source error:&message]) {
@@ -555,21 +605,16 @@ compressionLevel:(double)compressionLevel
     if (!success) message = @"Cannot create ZIP archive";
     const int level = compressionLevel == -1 ? Z_DEFAULT_COMPRESSION : (int)compressionLevel;
     const NSUInteger count = planner.names.count;
-    CFAbsoluteTime lastEvent = 0;
     for (NSUInteger i = 0; success && i < count; i++) {
         NSString *name = planner.names[i];
         id path = planner.paths[i];
+        [progress update:RNZAFraction(i, count) entry:name scanning:NO count:count];
         if (path == [NSNull null]) {
             success = [archive writeFolderAtPath:directory withFolderName:name withPassword:nil];
         } else {
             success = [archive writeFileAtPath:path withFileName:name compressionLevel:level password:nil AES:NO];
         }
         if (!success) message = [@"Cannot add to ZIP archive: " stringByAppendingString:name];
-        const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (now - lastEvent >= 0.1) {
-            lastEvent = now;
-            [self zipArchiveProgressEvent:i + 1 total:count + 1];
-        }
     }
     if (archive && ![archive close] && success) {
         success = NO;
@@ -586,7 +631,7 @@ compressionLevel:(double)compressionLevel
         return;
     }
     self.progress = 1.0;
-    [self zipArchiveProgressEvent:1 total:1]; // force 100%
+    [progress update:1 entry:@"" scanning:NO count:count]; // force 100%
     resolve(destinationPath);
 }
 
@@ -640,6 +685,20 @@ compressionLevel:(double)compressionLevel
     self.progressHandler = ^(NSUInteger entryNumber, NSUInteger total) {
         [weakSelf zipArchiveProgressEvent:entryNumber total:total];
     };
+}
+
+// Layla: events for `archive` with the fields Android and Windows send (see RNZAProgressThrottle).
+// filePath keeps its upstream iOS meaning: the entry being processed.
+- (RNZAProgressThrottle *)progressFor:(NSString *)archive {
+    __weak RNZipArchive *weakSelf = self;
+    return [[RNZAProgressThrottle alloc] initWithSink:^(double fraction, NSString *entry, BOOL scanning, unsigned long long count) {
+        RNZipArchive *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->hasListeners) return;
+        strongSelf.progress = (float)fraction;
+        [strongSelf sendEventWithName:@"zipArchiveProgressEvent" body:@{
+            @"progress": @(fraction), @"filePath": entry, @"archive": archive ?: @"", @"entry": entry,
+            @"scanning": @(scanning), @"entries": @(count)}];
+    }];
 }
 
 - (void)dispatchProgessEvent:(float)progress processedFilePath:(NSString *)processedFilePath {

@@ -41,13 +41,79 @@ public class ZipSourcesTest {
         path == null ? null : path.getPath(), name, recursive, suffixes.length == 0 ? null : Arrays.asList(suffixes));
   }
 
+  // One progress report, as RNZipArchiveModule.ZipProgress receives it.
+  private static final class Report {
+    final double fraction; final String entry; final boolean scanning; final long count;
+    Report(double fraction, String entry, boolean scanning, long count) {
+      this.fraction = fraction; this.entry = entry; this.scanning = scanning; this.count = count;
+    }
+  }
+
   private File zip(File target, double level, RNZipArchiveModule.ZipSourceSpec... sources) throws IOException {
-    RNZipArchiveModule.SourcePlanner planner = new RNZipArchiveModule.SourcePlanner(target);
+    return zip(target, level, new ArrayList<>(), sources);
+  }
+
+  private File zip(File target, double level, List<Report> reports, RNZipArchiveModule.ZipSourceSpec... sources)
+      throws IOException {
+    RNZipArchiveModule.ZipProgress progress = (fraction, entry, scanning, count) -> {
+      if (fraction < 0 || fraction > 1) throw new AssertionError("bad progress");
+      reports.add(new Report(fraction, entry, scanning, count));
+    };
+    RNZipArchiveModule.SourcePlanner planner = new RNZipArchiveModule.SourcePlanner(target, progress);
     for (RNZipArchiveModule.ZipSourceSpec source : sources) planner.add(source);
-    RNZipArchiveModule.writeZipSources(planner, target, level, (done, total) -> {
-      if (done < 0 || done > total) throw new AssertionError("bad progress");
-    });
+    RNZipArchiveModule.writeZipSources(planner, target, level, progress);
     return target;
+  }
+
+  @Test
+  public void reportsScanningThenEveryEntryBeingWritten() throws IOException {
+    File root = temp.newFolder("progress");
+    write(root, "ws/1/node_modules/pkg/index.js", "module.exports = 1;");
+    write(root, "ws/1/readme.md", "hi");
+    List<Report> reports = new ArrayList<>();
+    zip(new File(temp.getRoot(), "progress.zip"), -1, reports, source(new File(root, "ws"), "app-data/workspaces", true));
+    Set<String> scanned = new HashSet<>(), written = new HashSet<>();
+    boolean writing = false;
+    long count = 0;
+    double previous = 0;
+    for (Report report : reports) {
+      if (report.scanning) {
+        assertTrue("scanning never resumes", !writing);
+        assertEquals(0, report.fraction, 0);
+        assertTrue("count only grows", report.count >= count);
+        count = report.count;
+        scanned.add(report.entry);
+      } else {
+        writing = true;
+        assertEquals("entry count fixed once writing", count, report.count);
+        assertTrue("below 1 until the caller finishes", report.fraction < 1);
+        assertTrue("fraction only grows", report.fraction >= previous);
+        previous = report.fraction;
+        written.add(report.entry);
+      }
+    }
+    Set<String> expected = new HashSet<>(Arrays.asList(
+        "app-data", "app-data/workspaces", "app-data/workspaces/1", "app-data/workspaces/1/node_modules",
+        "app-data/workspaces/1/node_modules/pkg", "app-data/workspaces/1/node_modules/pkg/index.js",
+        "app-data/workspaces/1/readme.md"));
+    assertEquals(expected, scanned);
+    assertEquals(expected, written);
+    assertEquals(expected.size(), count);
+  }
+
+  @Test
+  public void throttledProgressKeepsTheSwitchAndTheEnd() {
+    List<Report> emitted = new ArrayList<>();
+    RNZipArchiveModule.ThrottledProgress progress = new RNZipArchiveModule.ThrottledProgress(
+        (fraction, entry, scanning, count) -> emitted.add(new Report(fraction, entry, scanning, count)), 60_000);
+    for (int i = 1; i <= 10_000; i++) progress.update(0, "scan/" + i, true, i);
+    for (int i = 0; i < 10_000; i++) progress.update(i / 10_000.0 * 0.999, "file/" + i, false, 10_000);
+    progress.update(1, "", false, 10_000);
+    progress.update(1, "", false, 10_000);
+    assertEquals("first report, switch from scanning, end", 3, emitted.size());
+    assertTrue(emitted.get(0).scanning);
+    assertEquals("file/0", emitted.get(1).entry);
+    assertEquals(1, emitted.get(2).fraction, 0);
   }
 
   private static String read(ZipFile zip, String name) throws IOException {

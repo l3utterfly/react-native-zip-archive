@@ -56,9 +56,23 @@ declare module "react-native-zip-archive" {
   export function unzipWithPassword(source: string, target: string, password: string): Promise<string>;
   export function unzipAssets(assetPath: string, target: string): Promise<string>;
 
-  export function subscribe(
-    callback: ({ progress, filePath }: { progress: number; filePath: string }) => void
-  ): NativeEventSubscription;
+  // Layla: unzip and zipSources add the fields after filePath on every platform (Windows: every
+  // call). Events come at most every ~100 ms, plus the switch from scanning and the final one.
+  export type ZipProgressEvent = {
+    progress: number;
+    // Upstream, per platform: the archive on Android and Windows, the entry on iOS.
+    filePath: string;
+    // The archive path as passed to unzip (source) or zipSources (target), to tell operations apart.
+    archive?: string;
+    // '/'-separated name inside the archive being processed, or just found while scanning; '' for none.
+    entry?: string;
+    // Still listing the work: walking the sources (zip) or reading the archive's directory (unzip).
+    scanning?: boolean;
+    // Entries found so far while scanning, the total afterwards (0 while unknown).
+    entries?: number;
+  };
+
+  export function subscribe(callback: (event: ZipProgressEvent) => void): NativeEventSubscription;
 
   export function getUncompressedSize(source: string, charset?: string): Promise<number>;
 }

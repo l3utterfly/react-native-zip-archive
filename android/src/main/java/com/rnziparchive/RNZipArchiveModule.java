@@ -144,22 +144,27 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
           destDir.mkdirs();
         }
 
+        // Layla: the entry being extracted, scanning while the directory is read, and at most
+        // one event per 100 ms (was one per entry: tens of thousands for a node_modules backup).
+        ZipProgress progress = progressFor(zipFilePath);
+        progress.update(0, "", true, 0);
         List<FileHeader> fileHeaderList = zipFile.getFileHeaders();
-        long totalBytes = Math.max(totalUncompressedSize(fileHeaderList), 1);
+        long totalBytes = totalUncompressedSize(fileHeaderList);
         long extractedBytes = 0;
+        final long count = fileHeaderList.size();
+        progress.update(0, "", true, count);
 
-        updateProgress(0, 1, zipFilePath); // force 0%
         for (FileHeader fileHeader : fileHeaderList) {
           ZipSecurity.validateExtractPath(destDirectory, fileHeader.getFileName());
+          progress.update(fraction(extractedBytes, totalBytes), fileHeader.getFileName(), false, count);
 
           if (!fileHeader.isDirectory()) {
             zipFile.extractFile(fileHeader, destDirectory, ZipSecurity.createExtractParameters());
             extractedBytes += Math.max(fileHeader.getUncompressedSize(), 0);
           }
-          updateProgress(extractedBytes, totalBytes, zipFilePath);
         }
 
-        updateProgress(1, 1, zipFilePath); // force 100%
+        progress.update(1, "", false, count); // force 100%
         promise.resolve(destDirectory);
       } catch (Exception ex) {
         updateProgress(0, 1, zipFilePath); // force 0%
@@ -495,9 +500,16 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
     final List<PlannedEntry> entries = new ArrayList<>();
     final Map<String, Boolean> names = new HashMap<>(); // name -> is directory
     final String destination;
+    final ZipProgress progress;
     long total = 0;
 
     SourcePlanner(File destination) throws IOException {
+      this(destination, (fraction, entry, scanning, count) -> {});
+    }
+
+    // `progress` hears every entry found (scanning), so it should be a ThrottledProgress.
+    SourcePlanner(File destination, ZipProgress progress) throws IOException {
+      this.progress = progress;
       File parent = destination.getAbsoluteFile().getParentFile();
       this.destination = parent != null && parent.exists()
           ? new File(realPath(parent), destination.getName()).getPath()
@@ -519,6 +531,7 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
       addParents(name);
       names.put(name, true);
       entries.add(new PlannedEntry(name, null, 0));
+      progress.update(0, name, true, entries.size());
     }
 
     void addParents(String name) throws IOException {
@@ -534,6 +547,7 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
       long size = file.length();
       total += size;
       entries.add(new PlannedEntry(name, file, size));
+      progress.update(0, name, true, entries.size());
     }
 
     static boolean matches(ZipSourceSpec source, String name) {
@@ -619,43 +633,92 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
       final File destination = new File(destFile).getAbsoluteFile();
       File temporary = null;
       try {
-        updateProgress(0, 1, destFile);
-        SourcePlanner planner = new SourcePlanner(destination);
+        ZipProgress progress = progressFor(destFile);
+        progress.update(0, "", true, 0);
+        SourcePlanner planner = new SourcePlanner(destination, progress);
         for (ZipSourceSpec spec : specs) planner.add(spec);
         File parent = destination.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
           throw new IOException("Cannot create " + parent);
         }
         temporary = File.createTempFile(".layla-zip-", ".tmp", parent);
-        writeZipSources(planner, temporary, compressionLevel,
-            (done, total) -> updateProgress(done, total, destFile));
+        writeZipSources(planner, temporary, compressionLevel, progress);
         // rename(2) replaces an existing destination atomically.
         if (!temporary.renameTo(destination)) throw new IOException("Cannot replace " + destFile);
         temporary = null;
+        progress.update(1, "", false, planner.entries.size());
       } catch (Exception ex) {
         promise.reject("RNZipArchiveError", ex.getMessage());
         return;
       } finally {
         if (temporary != null && !temporary.delete()) Log.w(TAG, "Cannot delete " + temporary);
       }
-      updateProgress(1, 1, destFile);
       promise.resolve(destFile);
     });
   }
 
+  // What unzip and zipSources are doing; the same fields as the Windows engine's Update.
   interface ZipProgress {
-    void update(long done, long total);
+    // fraction: share of bytes written or extracted, 0..1 (0 while scanning). entry: '/'-separated
+    // archive name being processed, or just found while scanning; "" for none. scanning: still
+    // listing the work. count: entries found so far while scanning, the final count afterwards.
+    void update(double fraction, String entry, boolean scanning, long count);
+  }
+
+  // Below 1 until the operation really ends, so only the final report counts as complete.
+  static double fraction(long done, long total) {
+    return total > 0 ? Math.min(0.999, (double) done / (double) total) : 0;
+  }
+
+  // Passes on at most one report per interval, plus the switch from scanning and the final 100 %:
+  // callers report every chunk and every entry, and each event is a bridge call.
+  static final class ThrottledProgress implements ZipProgress {
+    private final ZipProgress sink;
+    private final long intervalNanos;
+    private long lastTime;
+    private boolean emitted, lastScanning, finished;
+
+    ThrottledProgress(ZipProgress sink, long intervalMillis) {
+      this.sink = sink;
+      this.intervalNanos = intervalMillis * 1_000_000L;
+    }
+
+    @Override
+    public void update(double fraction, String entry, boolean scanning, long count) {
+      long now = System.nanoTime();
+      boolean complete = fraction >= 1 && !scanning;
+      if (finished || (emitted && scanning == lastScanning && !complete && now - lastTime < intervalNanos)) return;
+      lastTime = now;
+      emitted = true;
+      lastScanning = scanning;
+      finished = complete;
+      sink.update(fraction, entry, scanning, count);
+    }
+  }
+
+  private ZipProgress progressFor(String archive) {
+    return new ThrottledProgress((fraction, entry, scanning, count) -> {
+      final WritableMap map = Arguments.createMap();
+      map.putString(EVENT_KEY_FILENAME, archive); // upstream meaning on Android: the archive
+      map.putDouble(EVENT_KEY_PROGRESS, fraction);
+      map.putString("archive", archive);
+      map.putString("entry", entry);
+      map.putBoolean("scanning", scanning);
+      map.putDouble("entries", count);
+      emit(map);
+    }, 100);
   }
 
   static void writeZipSources(SourcePlanner planner, File temporary, double compressionLevel, ZipProgress progress)
       throws IOException {
     final byte[] buffer = new byte[256 * 1024];
     long done = 0;
-    long lastEvent = 0;
+    final long count = planner.entries.size();
     try (net.lingala.zip4j.io.outputstream.ZipOutputStream out = new net.lingala.zip4j.io.outputstream.ZipOutputStream(
         new BufferedOutputStream(new FileOutputStream(temporary), 256 * 1024))) {
       for (PlannedEntry entry : planner.entries) {
         if (Thread.currentThread().isInterrupted()) throw new IOException("ZIP operation cancelled");
+        progress.update(fraction(done, planner.total), entry.name, false, count);
         ZipParameters parameters = new ZipParameters();
         if (entry.file == null) {
           parameters.setFileNameInZip(entry.name + "/");
@@ -678,15 +741,11 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
         out.putNextEntry(parameters);
         long size = 0;
         try (InputStream in = new FileInputStream(entry.file)) {
-          for (int count; (count = in.read(buffer)) != -1; ) {
-            out.write(buffer, 0, count);
-            size += count;
-            done += count;
-            long now = System.currentTimeMillis();
-            if (planner.total > 0 && now - lastEvent >= 100) {
-              lastEvent = now;
-              progress.update(Math.min(done, planner.total - 1), planner.total);
-            }
+          for (int read; (read = in.read(buffer)) != -1; ) {
+            out.write(buffer, 0, read);
+            size += read;
+            done += read;
+            progress.update(fraction(done, planner.total), entry.name, false, count);
           }
         }
         if (size != entry.size) {
@@ -810,7 +869,10 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
     final WritableMap map = Arguments.createMap();
     map.putString(EVENT_KEY_FILENAME, zipFilePath);
     map.putDouble(EVENT_KEY_PROGRESS, progress);
+    emit(map);
+  }
 
+  private void emit(WritableMap map) {
     mainHandler.post(() -> {
       ReactApplicationContext context = getReactApplicationContext();
       if (context != null && context.hasActiveCatalystInstance()) {
