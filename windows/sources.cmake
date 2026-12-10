@@ -1,0 +1,25 @@
+set(ARCHIVE_SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_crypt.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_os.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_strm.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_strm_buf.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_strm_mem.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_strm_split.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_zip.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_zip_rw.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_os_win32.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_strm_os_win32.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/minizip/mz_strm_zlib.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/adler32.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/compress.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/crc32.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/deflate.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/infback.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/inffast.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/inflate.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/inftrees.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/trees.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/uncompr.c
+  ${CMAKE_CURRENT_LIST_DIR}/thirdparty/zlib/zutil.c
+)
+

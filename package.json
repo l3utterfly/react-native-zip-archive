@@ -51,5 +51,12 @@
     "android": {
       "javaPackageName": "com.rnziparchive"
     }
+  },
+  "react-native-windows": {
+    "init-windows": {
+      "name": "ZipArchiveWindows",
+      "namespace": "ZipArchiveWindows",
+      "template": "cpp-lib"
+    }
   }
 }
