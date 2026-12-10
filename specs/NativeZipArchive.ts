@@ -26,6 +26,13 @@ export interface Spec extends TurboModule {
     encryptionType: string,
     compressionLevel: number
   ): Promise<string>;
+  // Layla: elements are {path: string | null, name: string, recursive: boolean,
+  // suffixes: string[] | null}; parsed natively to keep the generated ObjC signature simple.
+  zipSources(
+    sources: Object[],
+    destinationPath: string,
+    compressionLevel: number
+  ): Promise<string>;
   zipFilesWithPassword(
     from: string[],
     destinationPath: string,

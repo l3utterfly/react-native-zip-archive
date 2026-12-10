@@ -55,6 +55,10 @@ public abstract class NativeZipArchiveSpec extends ReactContextBaseJavaModule im
 
   @ReactMethod
   @DoNotStrip
+  public abstract void zipSources(ReadableArray sources, String destinationPath, double compressionLevel, Promise promise);
+
+  @ReactMethod
+  @DoNotStrip
   public abstract void zipFolderWithPassword(String from, String destinationPath, String password, String encryptionType, double compressionLevel, Promise promise);
 
   @ReactMethod

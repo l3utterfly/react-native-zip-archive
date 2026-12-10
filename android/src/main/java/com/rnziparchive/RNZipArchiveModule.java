@@ -11,6 +11,7 @@ import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.Promise;
 import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReadableArray;
+import com.facebook.react.bridge.ReadableMap;
 import com.facebook.react.bridge.ReadableType;
 import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
@@ -18,6 +19,7 @@ import com.facebook.react.modules.core.DeviceEventManagerModule;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -25,7 +27,9 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
@@ -410,6 +414,287 @@ public class RNZipArchiveModule extends NativeZipArchiveSpec {
       updateProgress(1, 1, destFile); // force 100%
       promise.resolve(destFile);
     });
+  }
+
+  // ---- Layla: zipSources (patches/react-native-zip-archive+9.0.2.patch) ----
+  // Streams several files/directories into one archive, so callers need not copy them
+  // into a staging folder first. Semantics match index.d.ts `ZipSource` and the Windows
+  // engine: implied, de-duplicated parent directories; duplicate files fail; symbolic
+  // links are followed, but a directory link back to one of its ancestors fails.
+
+  static final class ZipSourceSpec {
+    final String path; // null: only an empty directory entry called `name`
+    final String name;
+    final boolean recursive;
+    final List<String> suffixes; // null: every file
+
+    ZipSourceSpec(String path, String name, boolean recursive, List<String> suffixes) {
+      this.path = path;
+      this.name = name;
+      this.recursive = recursive;
+      this.suffixes = suffixes;
+    }
+  }
+
+  static final class PlannedEntry {
+    final String name;
+    final File file; // null for a directory entry
+    final long size;
+
+    PlannedEntry(String name, File file, long size) {
+      this.name = name;
+      this.file = file;
+      this.size = size;
+    }
+  }
+
+  static List<ZipSourceSpec> parseZipSources(ReadableArray sources) {
+    List<ZipSourceSpec> result = new ArrayList<>();
+    for (int i = 0; i < sources.size(); i++) {
+      if (sources.getType(i) != ReadableType.Map) {
+        throw new IllegalArgumentException("ZIP source " + i + " is not an object");
+      }
+      ReadableMap source = sources.getMap(i);
+      if (source == null
+          || !source.hasKey("name") || source.getType("name") != ReadableType.String
+          || !source.hasKey("path")
+          || (source.getType("path") != ReadableType.Null && source.getType("path") != ReadableType.String)
+          || !source.hasKey("recursive") || source.getType("recursive") != ReadableType.Boolean
+          || !source.hasKey("suffixes")
+          || (source.getType("suffixes") != ReadableType.Null && source.getType("suffixes") != ReadableType.Array)) {
+        throw new IllegalArgumentException(
+            "Each ZIP source needs name, path (string|null), recursive and suffixes (string[]|null)");
+      }
+      List<String> suffixes = null;
+      if (source.getType("suffixes") == ReadableType.Array) {
+        suffixes = readableArrayToStringList(source.getArray("suffixes"));
+      }
+      result.add(new ZipSourceSpec(
+          source.getType("path") == ReadableType.Null ? null : source.getString("path"),
+          source.getString("name"),
+          source.getBoolean("recursive"),
+          suffixes));
+    }
+    return result;
+  }
+
+  private static void checkZipComponent(String component, String name) throws IOException {
+    // Backslashes would become separators when the archive is restored on Windows.
+    if (component.isEmpty() || component.equals(".") || component.equals("..")
+        || component.indexOf('\\') >= 0 || component.indexOf('\0') >= 0) {
+      throw new IOException("Invalid ZIP entry name: " + name);
+    }
+  }
+
+  private static void checkZipName(String name) throws IOException {
+    if (name.startsWith("/") || name.endsWith("/")) throw new IOException("Invalid ZIP entry name: " + name);
+    for (String component : name.split("/", -1)) checkZipComponent(component, name);
+  }
+
+  static final class SourcePlanner {
+    final List<PlannedEntry> entries = new ArrayList<>();
+    final Map<String, Boolean> names = new HashMap<>(); // name -> is directory
+    final String destination;
+    long total = 0;
+
+    SourcePlanner(File destination) throws IOException {
+      File parent = destination.getAbsoluteFile().getParentFile();
+      this.destination = parent != null && parent.exists()
+          ? new File(realPath(parent), destination.getName()).getPath()
+          : destination.getAbsolutePath();
+    }
+
+    // Resolves symbolic links (File.getCanonicalPath does not on every JVM). Needs API 26.
+    static String realPath(File file) throws IOException {
+      return file.toPath().toRealPath().toString();
+    }
+
+    void addDirectory(String name) throws IOException {
+      if (name.isEmpty()) return;
+      Boolean directory = names.get(name);
+      if (directory != null) {
+        if (!directory) throw new IOException("ZIP entry is both a file and a directory: " + name);
+        return;
+      }
+      addParents(name);
+      names.put(name, true);
+      entries.add(new PlannedEntry(name, null, 0));
+    }
+
+    void addParents(String name) throws IOException {
+      for (int slash = name.indexOf('/'); slash >= 0; slash = name.indexOf('/', slash + 1)) {
+        addDirectory(name.substring(0, slash));
+      }
+    }
+
+    void addFile(String name, File file) throws IOException {
+      addParents(name);
+      if (names.containsKey(name)) throw new IOException("Duplicate ZIP entry: " + name);
+      names.put(name, false);
+      long size = file.length();
+      total += size;
+      entries.add(new PlannedEntry(name, file, size));
+    }
+
+    static boolean matches(ZipSourceSpec source, String name) {
+      if (source.suffixes == null) return true;
+      for (String suffix : source.suffixes) {
+        if (name.endsWith(suffix)) return true;
+      }
+      return false;
+    }
+
+    void add(ZipSourceSpec source) throws IOException {
+      if (!source.name.isEmpty()) checkZipName(source.name);
+      if (source.path == null) {
+        if (source.name.isEmpty()) throw new IOException("An empty ZIP directory needs a name");
+        addDirectory(source.name);
+        return;
+      }
+      File file = new File(source.path);
+      if (file.isDirectory()) {
+        addDirectory(source.name);
+        List<String> ancestors = new ArrayList<>();
+        ancestors.add(realPath(file));
+        walk(file, source.name, source, ancestors);
+      } else if (file.isFile()) {
+        if (source.name.isEmpty()) throw new IOException("A ZIP file source needs a name");
+        if (realPath(file).equals(destination)) {
+          throw new IOException("ZIP destination must not be one of its sources");
+        }
+        addFile(source.name, file);
+      } else {
+        throw new IOException((file.exists() ? "Unsupported ZIP source: " : "ZIP source does not exist: ")
+            + source.path);
+      }
+    }
+
+    void walk(File directory, String prefix, ZipSourceSpec source, List<String> ancestors) throws IOException {
+      if (Thread.currentThread().isInterrupted()) throw new IOException("ZIP operation cancelled");
+      String canonical = ancestors.get(ancestors.size() - 1);
+      if (destination.equals(canonical) || destination.startsWith(canonical + File.separator)) {
+        throw new IOException("ZIP destination must be outside the source folder");
+      }
+      String[] children = directory.list();
+      if (children == null) throw new IOException("Cannot list " + directory);
+      Arrays.sort(children);
+      for (String child : children) {
+        checkZipComponent(child, child);
+        String entry = prefix.isEmpty() ? child : prefix + "/" + child;
+        File file = new File(directory, child);
+        // isDirectory/isFile follow symbolic links, like the RNFS copy this replaces.
+        if (file.isDirectory()) {
+          if (!source.recursive) continue;
+          String target = realPath(file);
+          if (ancestors.contains(target)) throw new IOException("Link loop in ZIP source: " + file);
+          addDirectory(entry);
+          ancestors.add(target);
+          walk(file, entry, source, ancestors);
+          ancestors.remove(ancestors.size() - 1);
+        } else if (file.isFile()) {
+          if (matches(source, child)) addFile(entry, file);
+        } else {
+          throw new IOException((file.exists() ? "Unsupported ZIP source entry: " : "Broken link in ZIP source: ")
+              + file);
+        }
+      }
+    }
+  }
+
+  @Override
+  public void zipSources(final ReadableArray sources, final String destFile, final double compressionLevel,
+                         final Promise promise) {
+    final List<ZipSourceSpec> specs;
+    try {
+      if (compressionLevel != -1
+          && (compressionLevel < 0 || compressionLevel > 9 || compressionLevel != Math.floor(compressionLevel))) {
+        throw new IllegalArgumentException("Compression level must be -1 or 0..9");
+      }
+      specs = parseZipSources(sources);
+    } catch (IllegalArgumentException ex) {
+      promise.reject("RNZipArchiveError", ex.getMessage());
+      return;
+    }
+    executor.submit(() -> {
+      final File destination = new File(destFile).getAbsoluteFile();
+      File temporary = null;
+      try {
+        updateProgress(0, 1, destFile);
+        SourcePlanner planner = new SourcePlanner(destination);
+        for (ZipSourceSpec spec : specs) planner.add(spec);
+        File parent = destination.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+          throw new IOException("Cannot create " + parent);
+        }
+        temporary = File.createTempFile(".layla-zip-", ".tmp", parent);
+        writeZipSources(planner, temporary, compressionLevel,
+            (done, total) -> updateProgress(done, total, destFile));
+        // rename(2) replaces an existing destination atomically.
+        if (!temporary.renameTo(destination)) throw new IOException("Cannot replace " + destFile);
+        temporary = null;
+      } catch (Exception ex) {
+        promise.reject("RNZipArchiveError", ex.getMessage());
+        return;
+      } finally {
+        if (temporary != null && !temporary.delete()) Log.w(TAG, "Cannot delete " + temporary);
+      }
+      updateProgress(1, 1, destFile);
+      promise.resolve(destFile);
+    });
+  }
+
+  interface ZipProgress {
+    void update(long done, long total);
+  }
+
+  static void writeZipSources(SourcePlanner planner, File temporary, double compressionLevel, ZipProgress progress)
+      throws IOException {
+    final byte[] buffer = new byte[256 * 1024];
+    long done = 0;
+    long lastEvent = 0;
+    try (net.lingala.zip4j.io.outputstream.ZipOutputStream out = new net.lingala.zip4j.io.outputstream.ZipOutputStream(
+        new BufferedOutputStream(new FileOutputStream(temporary), 256 * 1024))) {
+      for (PlannedEntry entry : planner.entries) {
+        if (Thread.currentThread().isInterrupted()) throw new IOException("ZIP operation cancelled");
+        ZipParameters parameters = new ZipParameters();
+        if (entry.file == null) {
+          parameters.setFileNameInZip(entry.name + "/");
+          parameters.setCompressionMethod(CompressionMethod.STORE);
+          parameters.setEntrySize(0);
+          out.putNextEntry(parameters);
+          out.closeEntry();
+          continue;
+        }
+        parameters.setFileNameInZip(entry.name);
+        parameters.setLastModifiedFileTime(entry.file.lastModified());
+        // Like zip4j's own addFile: a known size lets it write ZIP64 headers for >4 GiB models.
+        parameters.setEntrySize(entry.size);
+        if (compressionLevel == 0) {
+          parameters.setCompressionMethod(CompressionMethod.STORE);
+        } else {
+          parameters.setCompressionMethod(CompressionMethod.DEFLATE);
+          parameters.setCompressionLevel(getCompressionLevel(compressionLevel));
+        }
+        out.putNextEntry(parameters);
+        long size = 0;
+        try (InputStream in = new FileInputStream(entry.file)) {
+          for (int count; (count = in.read(buffer)) != -1; ) {
+            out.write(buffer, 0, count);
+            size += count;
+            done += count;
+            long now = System.currentTimeMillis();
+            if (planner.total > 0 && now - lastEvent >= 100) {
+              lastEvent = now;
+              progress.update(Math.min(done, planner.total - 1), planner.total);
+            }
+          }
+        }
+        if (size != entry.size) {
+          throw new IOException("Source changed while creating ZIP archive: " + entry.file);
+        }
+        out.closeEntry();
+      }
+    }
   }
 
   @Override

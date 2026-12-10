@@ -104,6 +104,25 @@ export const zip = (source, target, compressionLevel = DEFAULT_COMPRESSION) => {
       );
 };
 
+// Layla: streams several files/directories straight into one archive, so callers
+// need not copy them into a staging folder first. See index.d.ts `ZipSource`.
+export const zipSources = (
+  sources,
+  target,
+  compressionLevel = DEFAULT_COMPRESSION
+) => {
+  return getRNZipArchive().zipSources(
+    sources.map((source) => ({
+      path: source.path == null ? null : normalizeFilePath(source.path),
+      name: source.name,
+      recursive: source.recursive,
+      suffixes: source.suffixes == null ? null : [...source.suffixes],
+    })),
+    normalizeFilePath(target),
+    compressionLevel
+  );
+};
+
 export const unzipAssets = (source, target) => {
   const RNZipArchive = getRNZipArchive();
   if (!RNZipArchive.unzipAssets) {
